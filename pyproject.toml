@@ -1,0 +1,19 @@
+[project]
+name = "corpus-2-dataset"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fonttools>=4.61.1",
+    "numpy>=2.4.2",
+    "opencv-python>=4.13.0.92",
+    "pillow>=12.1.1",
+    "pip>=26.0.1",
+    "psutil>=7.2.2",
+    "pycairo>=1.29.0",
+    "pygobject>=3.54.5",
+    "pyyaml>=6.0.3",
+    "scipy>=1.17.0",
+    "tqdm>=4.67.3",
+]

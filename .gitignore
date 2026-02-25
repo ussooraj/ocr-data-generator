@@ -1,0 +1,26 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.fontconfig
+
+corpus/cache/*
+corpus/word_dict/*
+backgrounds/*
+corpus/raw/*
+!corpus/raw/PUT_YOUR_CORPUS_HERE
+corpus/cache/*
+corpus/dict/*
+fonts/*.ttf
+logs/*
+scripts/
+backup/
+output/*
+
+*.jpg
