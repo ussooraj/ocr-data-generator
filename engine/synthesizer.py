@@ -1,0 +1,303 @@
+"""Synthetic text synthesizer for gap-filling in the training corpus."""
+
+import random
+import re
+import yaml
+from pathlib import Path
+from typing import Dict, List, Set, Optional
+from collections import Counter
+
+from core.text_utils import clean_text, detect_script_type, get_length_bucket
+
+
+def load_word_dict(
+    word_dict_path: str,
+    allowed_chars: Set[str],
+    max_entries: Optional[int] = None,
+) -> List[str]:
+
+    path = Path(word_dict_path)
+    if not path.exists():
+        print(f"  [WARN] Word dictionary not found: {word_dict_path}")
+        return []
+
+    print(f"  Loading word dictionary from: {word_dict_path}")
+
+    words_set = set()
+
+    with open(path, 'r', encoding='utf-8') as f:
+        entries = yaml.safe_load(f)
+
+    if not isinstance(entries, list):
+        print(f"  [WARN] Unexpected format (expected list, got {type(entries).__name__})")
+        return []
+
+    count = 0
+    for entry in entries:
+        if max_entries and count >= max_entries:
+            break
+        count += 1
+
+        headword = entry.get('entry', '')
+        if headword:
+            cleaned_head = re.sub(r'\d+$', '', headword).strip()
+            if cleaned_head:
+                filtered = clean_text(cleaned_head, allowed_chars)
+                if filtered and _is_malayalam(filtered):
+                    words_set.add(filtered)
+
+        for defn in entry.get('defs', []):
+            def_text = defn.get('entry', '')
+            if def_text:
+                for word in def_text.split():
+                    word = word.strip('.,;:!?()"\'- ')
+                    filtered = clean_text(word, allowed_chars)
+                    if filtered and len(filtered) >= 2 and _is_malayalam(filtered):
+                        words_set.add(filtered)
+
+    words = sorted(words_set)
+    print(f"  Extracted {len(words):,} unique Malayalam words")
+    return words
+
+
+def _is_malayalam(text: str) -> bool:
+    """Check if text contains at least one Malayalam character."""
+    return any(0x0D00 <= ord(c) <= 0x0D7F for c in text)
+
+
+def find_words_with_chars(
+    words: List[str],
+    target_chars: Set[str],
+) -> Dict[str, List[str]]:
+    """Map each target character to dictionary words containing it."""
+    char_to_words = {c: [] for c in target_chars}
+
+    for word in words:
+        for c in target_chars:
+            if c in word:
+                char_to_words[c].append(word)
+
+    return char_to_words
+
+
+def generate_rare_char_texts(
+    word_dict_words: List[str],
+    rare_chars_config: Dict,
+    allowed_chars: Set[str],
+    count: int = 5000,
+    seed: int = 42,
+) -> List[Dict]:
+    """Generate text chunks focused on rare characters.
+
+    Returns:
+        List of tagged chunk dicts with source='synthetic_rare'.
+    """
+    rng = random.Random(seed)
+
+    all_rare = set()
+    if rare_chars_config:
+        all_rare.update(rare_chars_config.get('malayalam', []))
+        all_rare.update(rare_chars_config.get('symbols', []))
+
+    if not all_rare:
+        return []
+
+    char_to_words = find_words_with_chars(word_dict_words, all_rare)
+
+    carriers = [
+        "{word}",
+        "{word} എന്ന വാക്ക്",
+        "ഇത് {word} ആണ്",
+        "{word} ഒരു പദം",
+        "{word} എന്ന പേര്",
+    ]
+
+    results = []
+    per_char = max(1, count // max(1, len(all_rare)))
+
+    for char in all_rare:
+        words_with_char = char_to_words.get(char, [])
+        generated = 0
+
+        # dictionary words (direct or in carrier phrase)
+        if words_with_char:
+            for _ in range(min(per_char, len(words_with_char) * 3)):
+                word = rng.choice(words_with_char)
+
+                if rng.random() < 0.5:
+                    text = word
+                else:
+                    template = rng.choice(carriers)
+                    text = template.format(word=word)
+
+                text = clean_text(text, allowed_chars)
+                if text and len(text) <= 60:
+                    results.append(_make_entry(text, 'synthetic_rare'))
+                    generated += 1
+                    if generated >= per_char:
+                        break
+
+        # fallback simple patterns
+        remaining = per_char - generated
+        if remaining > 0 and char in allowed_chars:
+            for _ in range(remaining):
+                if word_dict_words:
+                    common_word = rng.choice(word_dict_words[:1000])
+                    text = f"{common_word} {char}"
+                else:
+                    text = char
+
+                text = clean_text(text, allowed_chars)
+                if text and len(text) <= 60:
+                    results.append(_make_entry(text, 'synthetic_rare'))
+
+    rng.shuffle(results)
+    print(f"  Generated {len(results):,} rare-char-focused chunks")
+    return results
+
+
+def generate_number_templates(
+    count: int = 5000,
+    allowed_chars: Set[str] = None,
+    seed: int = 42,
+) -> List[Dict]:
+    """
+    Generate text chunks with document-style number patterns.
+    Covers currency, dates, codes/IDs, math expressions, and ranges.
+    """
+    rng = random.Random(seed)
+
+    templates = [
+        # Currency
+        lambda: f"₹ {rng.randint(1, 99999)}",
+        lambda: f"Total: ₹ {rng.randint(100, 99999)}.00",
+        lambda: f"₹ {rng.randint(1, 999)}.{rng.randint(0, 99):02d}",
+        lambda: f"Amount: ₹ {rng.randint(1000, 99999)}",
+        lambda: f"Price: ₹ {rng.randint(10, 9999)}",
+        # Dates
+        lambda: f"{rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/{rng.randint(1990, 2030)}",
+        lambda: f"Date: {rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/{rng.randint(2000, 2026)}",
+        lambda: f"{rng.randint(1, 28):02d}-{rng.randint(1, 12):02d}-{rng.randint(2000, 2026)}",
+        # Codes & IDs
+        lambda: f"File No: {rng.randint(1, 999)}/{rng.randint(2000, 2026)}",
+        lambda: f"Page {rng.randint(1, 500)}",
+        lambda: f"ID: {rng.randint(100, 9999)}-{rng.randint(100, 9999)}",
+        lambda: f"No. {rng.randint(1, 9999)}",
+        lambda: f"Reg. No. {rng.randint(1000, 99999)}",
+        lambda: f"Ph: {rng.randint(7000000000, 9999999999)}",
+        # Math
+        lambda: f"{rng.randint(1, 100)} + {rng.randint(1, 100)} = {rng.randint(2, 200)}",
+        lambda: f"{rng.randint(1, 1000)} ≤ {rng.randint(1, 1000)}",
+        lambda: f"{rng.randint(1, 1000)} ≥ {rng.randint(1, 1000)}",
+        lambda: f"{rng.randint(1, 100)} ≠ {rng.randint(1, 100)}",
+        lambda: f"{rng.randint(1, 100)} ± {rng.randint(1, 10)}",
+        lambda: f"{rng.randint(0, 360)}°",
+        lambda: f"{rng.randint(1, 100)} ÷ {rng.randint(1, 10)}",
+        # Ranges
+        lambda: f"{rng.randint(1, 100)} - {rng.randint(100, 500)}",
+        lambda: f"Rs. {rng.randint(100, 9999)} - {rng.randint(10000, 99999)}",
+    ]
+
+    results = []
+    for _ in range(count):
+        template_fn = rng.choice(templates)
+        text = template_fn()
+
+        if allowed_chars:
+            text = clean_text(text, allowed_chars)
+
+        if text and len(text) <= 60:
+            results.append(_make_entry(text, 'synthetic_rules'))
+
+    rng.shuffle(results)
+    print(f"  Generated {len(results):,} number/math template chunks")
+    return results
+
+
+def generate_symbol_texts(
+    allowed_chars: Set[str],
+    count: int = 2000,
+    seed: int = 42,
+) -> List[Dict]:
+    """Generate text chunks heavy on symbols and punctuation."""
+    rng = random.Random(seed)
+
+    symbols = [c for c in allowed_chars if not c.isalnum() and not c.isspace()
+               and ord(c) < 0x0D00]
+
+    if not symbols:
+        return []
+
+    results = []
+    for _ in range(count):
+        n_symbols = rng.randint(2, 8)
+        chosen = [rng.choice(symbols) for _ in range(n_symbols)]
+
+        if rng.random() < 0.5:
+            num = str(rng.randint(1, 9999))
+            insert_pos = rng.randint(0, len(chosen))
+            chosen.insert(insert_pos, num)
+
+        text = ' '.join(chosen)
+        text = clean_text(text, allowed_chars)
+
+        if text and len(text) <= 60:
+            results.append(_make_entry(text, 'synthetic_rules'))
+
+    rng.shuffle(results)
+    print(f"  Generated {len(results):,} symbol-heavy chunks")
+    return results
+
+
+def _make_entry(text: str, source: str) -> Dict:
+    """Create a tagged entry dict for a synthetic chunk."""
+    return {
+        'text': text,
+        'script_type': detect_script_type(text),
+        'length_bucket': get_length_bucket(len(text)),
+        'length': len(text),
+        'has_rare_chars': False,
+        'rare_chars': [],
+        'source': source,
+    }
+
+
+def synthesize_all(
+    word_dict_path: str,
+    allowed_chars: Set[str],
+    rare_chars_config: Dict,
+    target_synthetic_count: int,
+    seed: int = 42,
+) -> List[Dict]:
+    """Orchestrate all synthetic text generation.
+
+    Distributes the target count as: 40% rare-char focused,
+    40% number/math templates, 20% symbol-heavy.
+    """
+    print(f"\nSYNTHESIZER: Generating {target_synthetic_count:,} synthetic chunks")
+
+    rare_count = int(target_synthetic_count * 0.40)
+    number_count = int(target_synthetic_count * 0.40)
+    symbol_count = target_synthetic_count - rare_count - number_count
+
+    word_dict_words = load_word_dict(word_dict_path, allowed_chars)
+
+    rare_chunks = generate_rare_char_texts(
+        word_dict_words, rare_chars_config, allowed_chars,
+        count=rare_count, seed=seed
+    )
+
+    number_chunks = generate_number_templates(
+        count=number_count, allowed_chars=allowed_chars, seed=seed + 1
+    )
+
+    symbol_chunks = generate_symbol_texts(
+        allowed_chars, count=symbol_count, seed=seed + 2
+    )
+
+    all_synthetic = rare_chunks + number_chunks + symbol_chunks
+
+    print(f"  Total synthetic: {len(all_synthetic):,} "
+          f"(rare={len(rare_chunks)}, numbers={len(number_chunks)}, symbols={len(symbol_chunks)})")
+
+    return all_synthetic
