@@ -1,0 +1,33 @@
+# Corpus Balancing Configuration
+target_size: 128000 
+
+rare_chars:
+  malayalam: ["ൄ", "ൺ", "ഝ", "ഢ", "ഥ", "ഫ", "ഭ", "ഞ", "ഴ", "ങ", "ഘ", "ഛ", "ഋ"]
+  symbols: ["/", "%", "₹", "≤", "≥", "≠", "∴", "⊂", "÷", "°", "±"]
+  digits: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+distribution:
+  malayalam_only: 0.35
+  english_only: 0.25
+  mixed: 0.20
+  symbol_heavy: 0.10
+  rare_char_focus: 0.10
+
+lengths:
+  short: 0.25    # 1-{short_max} chars
+  medium: 0.45   # {short_max+1}-{medium_max} chars
+  long: 0.30     # {medium_max+1}-{long_max} chars
+
+length_thresholds:
+  short_max: 10
+  medium_max: 30
+  long_max: 50
+
+sources:
+  raw_corpus: 0.70
+  synthetic_dict: 0.15
+  synthetic_rules: 0.15
+
+chunking:
+  word_range: [1, 5]
+  include_lines: true

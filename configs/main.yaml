@@ -1,0 +1,18 @@
+# Master Configuration
+paths:
+  corpus_dir: ./corpus/raw
+  char_dict: ./corpus/char_dict/dict.txt
+  word_dict: ./corpus/word_dict/datuk.yaml
+  output_dir: ./output
+  fonts_dir: ./fonts
+  backgrounds_dir: ./backgrounds
+
+# Pipeline Control
+pipeline:
+  workers: 4
+  seed: 42
+  batch_size: 1000
+
+# Config References
+corpus_config: configs/corpus_config.yaml
+render_config: configs/render_config.yaml

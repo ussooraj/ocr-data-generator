@@ -1,0 +1,48 @@
+# Image Rendering Configuration
+image:
+  height: 48
+  font_size: 36
+  format: jpg
+  quality: 95
+
+# Train/Val Split
+train_ratio: 0.92
+
+# Augmentations
+augmentations:
+  enabled: true
+  probability: 0.8
+  clean_ratio: 0.4
+  
+  # Geometric
+  rotation: [-5, 5]
+  skew: [-0.1, 0.1]
+  shear: [-0.1, 0.1]
+  perspective: 0.02
+  
+  # Color
+  brightness: [0.6, 1.4]
+  contrast: [0.6, 1.4]
+  text_color: [0, 80]
+  bg_color: [200, 255]
+  min_contrast: 3.0
+  
+  # Noise & Blur
+  gaussian_noise: [0.01, 0.2]
+  salt_pepper: [0.01, 0.2]
+  blur: [1, 4]
+  jpeg_artifacts: [40, 90]
+  
+  # Effects
+  erosion: true
+  dilation: true
+  shadow: true
+  texture_prob: 0.6
+  texture_opacity: [0.6, 1.0]
+  font_size_var: [0.9, 1.1]
+
+  # Advanced Degradations
+  elastic_distortion: [2.0, 5.0]
+  localized_shadow: true
+  motion_blur: [2, 6]
+  bleed_through: true
