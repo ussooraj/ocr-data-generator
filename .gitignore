@@ -13,6 +13,7 @@ wheels/
 corpus/cache/*
 corpus/word_dict/*
 backgrounds/*
+!backgrounds/PUT_YOUR_BACKGROUNDS_HERE
 corpus/raw/*
 !corpus/raw/PUT_YOUR_CORPUS_HERE
 corpus/cache/*
