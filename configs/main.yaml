@@ -1,7 +1,7 @@
 # Master Configuration
 paths:
   corpus_dir: ./corpus/raw
-  char_dict: ./corpus/char_dict/dict.txt
+  char_dict: ./corpus/char_dict/dict-v2.txt
   word_dict: ./corpus/word_dict/datuk.yaml
   output_dir: ./output
   fonts_dir: ./fonts

@@ -4,6 +4,10 @@ All character filtering is governed by dict.txt -- the sole source of truth
 for allowed characters. ZWJ (U+200D) and ZWNJ (U+200C) are excluded from
 dict.txt because they are invisible rendering hints with no visual features,
 which degrade CTC-based OCR training.
+
+Before filtering, legacy ZWJ-based chillu sequences are canonicalized to
+their atomic Unicode equivalents (introduced in Unicode 5.1). This prevents
+the silent corruption of chillus when ZWJ is stripped.
 """
 
 import unicodedata
@@ -13,6 +17,29 @@ from typing import Set, List
 from pathlib import Path
 
 _RE_H_WS = re.compile(r'[ \t]+')
+
+# Legacy chillu sequences: Consonant + Virama (U+0D4D) + ZWJ (U+200D)
+# mapped to their atomic Unicode equivalents (U+0D7A–U+0D7F).
+_CHILLU_MAP = {
+    '\u0D23\u0D4D\u200D': '\u0D7A',  # ണ + ് + ZWJ → ൺ (Chillu NN)
+    '\u0D28\u0D4D\u200D': '\u0D7B',  # ന + ് + ZWJ → ൻ (Chillu N)
+    '\u0D30\u0D4D\u200D': '\u0D7C',  # ര + ് + ZWJ → ർ (Chillu RR)
+    '\u0D32\u0D4D\u200D': '\u0D7D',  # ല + ് + ZWJ → ൽ (Chillu L)
+    '\u0D33\u0D4D\u200D': '\u0D7E',  # ള + ് + ZWJ → ൾ (Chillu LL)
+    '\u0D15\u0D4D\u200D': '\u0D7F',  # ക + ് + ZWJ → ൿ (Chillu K)
+}
+
+
+def canonicalize_malayalam(text: str) -> str:
+    for legacy_seq, atomic in _CHILLU_MAP.items():
+        text = text.replace(legacy_seq, atomic)
+
+    text = text.replace('\u200D', '')   # Zero Width Joiner
+    text = text.replace('\u200C', '')   # Zero Width Non-Joiner
+    text = text.replace('\u200B', '')   # Zero Width Space
+    text = text.replace('\uFEFF', '')   # Byte Order Mark
+
+    return text
 
 
 def load_allowed_chars(dict_path: str) -> Set[str]:
@@ -39,6 +66,8 @@ def clean_text(text: str, allowed_chars: Set[str]) -> str:
         return ""
 
     text = unicodedata.normalize('NFC', text)
+    text = canonicalize_malayalam(text)
+
     filtered_chars = []
 
     for char in text:
