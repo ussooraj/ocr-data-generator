@@ -19,6 +19,9 @@ from PIL import Image
 from fontTools.ttLib import TTFont
 
 
+SYSTEM_FALLBACK_FAMILIES = ["Noto Sans Malayalam", "Noto Sans", "DejaVu Sans", "sans-serif"]
+
+
 def configure_fontconfig(fonts_dir: str) -> None:
     """Write a temporary fontconfig configuration pointing to `fonts_dir`.
 
@@ -71,7 +74,7 @@ class FontCache:
             print(f"Warning: Fonts directory not found: {self.fonts_dir}")
             return
 
-        font_files = list(self.fonts_dir.glob("*.ttf")) + list(self.fonts_dir.glob("*.otf"))
+        font_files = self._discover_font_files()
 
         for font_path in font_files:
             try:
@@ -80,6 +83,16 @@ class FontCache:
                 print(f"Warning: Could not load font {font_path.name}: {e}")
 
         print(f"FontCache: Loaded {len(self.fonts)} fonts")
+
+    def _discover_font_files(self) -> List[Path]:
+        """Recursively discover project fonts while skipping generated fontconfig files."""
+        font_files: List[Path] = []
+        for pattern in ("*.ttf", "*.otf"):
+            font_files.extend(
+                path for path in self.fonts_dir.rglob(pattern)
+                if path.is_file() and ".fontconfig" not in path.parts
+            )
+        return sorted(set(font_files))
 
     def _analyze_font(self, font_path: Path) -> None:
         """Extract family name and Unicode coverage from a font file."""
@@ -104,11 +117,27 @@ class FontCache:
 
         tt.close()
         has_malayalam = any(0x0D00 <= cp <= 0x0D7F for cp in coverage)
+        has_latin = any(
+            (0x0041 <= cp <= 0x005A) or (0x0061 <= cp <= 0x007A)
+            for cp in coverage
+        )
+        has_digits = any(0x0030 <= cp <= 0x0039 for cp in coverage)
+        has_symbols = any(
+            not chr(cp).isalnum() and not chr(cp).isspace()
+            for cp in coverage
+            if cp <= 0x10FFFF
+        )
+        relative_parts = [part.lower() for part in font_path.relative_to(self.fonts_dir).parts[:-1]]
 
         self.fonts[str(font_path)] = {
             'family': family,
             'coverage': coverage,
             'is_primary': has_malayalam,
+            'has_latin': has_latin,
+            'has_digits': has_digits,
+            'has_symbols': has_symbols,
+            'coverage_size': len(coverage),
+            'folder_hints': relative_parts,
             'path': str(font_path)
         }
 
@@ -137,7 +166,130 @@ class FontCache:
                 compatible.append(font_path)
         return compatible
 
-    def get_font_for_text(self, text: str, use_round_robin: bool = True) -> Tuple[str, List[str]]:
+    def _get_text_profile(self, text: str) -> Dict[str, int]:
+        """Summarize script makeup for font ranking."""
+        profile = {
+            'malayalam': 0,
+            'latin': 0,
+            'digits': 0,
+            'symbols': 0,
+        }
+
+        for char in text:
+            if char.isspace():
+                continue
+
+            codepoint = ord(char)
+            if 0x0D00 <= codepoint <= 0x0D7F:
+                profile['malayalam'] += 1
+            elif char.isascii() and char.isalpha():
+                profile['latin'] += 1
+            elif char.isdigit():
+                profile['digits'] += 1
+            else:
+                profile['symbols'] += 1
+
+        return profile
+
+    def _score_font_for_text(self, font_path: str, text: str, fully_compatible: bool) -> Tuple[float, int]:
+        """Score a font for the text; higher is better."""
+        data = self.fonts[font_path]
+        profile = self._get_text_profile(text)
+        unique_chars = {char for char in text if not char.isspace()}
+        covered_chars = sum(1 for char in unique_chars if ord(char) in data['coverage'])
+        family_name = data['family'].lower()
+
+        score = float(covered_chars * 4)
+        if fully_compatible:
+            score += 50.0
+
+        if profile['malayalam']:
+            score += 20.0 if data['is_primary'] else -20.0
+            if 'malayalam' in data['folder_hints'] or 'ml' in data['folder_hints']:
+                score += 3.0
+        else:
+            score += 14.0 if not data['is_primary'] else -10.0
+            if 'english' in data['folder_hints'] or 'latin' in data['folder_hints']:
+                score += 3.0
+
+        if profile['latin']:
+            score += 10.0 if data['has_latin'] else -8.0
+        if profile['digits']:
+            score += 4.0 if data['has_digits'] else -4.0
+        if profile['symbols']:
+            score += 4.0 if data['has_symbols'] else -4.0
+            if 'symbol' in data['folder_hints'] or 'symbols' in data['folder_hints']:
+                score += 2.0
+        elif profile['latin'] and ('symbol' in family_name or 'math' in family_name):
+            score -= 8.0
+
+        desired_scripts = sum(1 for key in ('malayalam', 'latin', 'digits', 'symbols') if profile[key] > 0)
+        font_scripts = sum(
+            1 for flag in ('is_primary', 'has_latin', 'has_digits', 'has_symbols')
+            if data[flag]
+        )
+        score -= abs(font_scripts - desired_scripts) * 0.5
+        score -= data['coverage_size'] / 100000.0
+
+        return score, covered_chars
+
+    def _pick_font(self, candidates: List[str], text: str, fully_compatible: bool, use_round_robin: bool) -> Optional[str]:
+        """Pick from the highest-ranked candidates, optionally round-robin among ties."""
+        if not candidates:
+            return None
+
+        scored = []
+        for font_path in candidates:
+            score, covered_chars = self._score_font_for_text(font_path, text, fully_compatible)
+            scored.append((score, covered_chars, font_path))
+
+        best_score = max(score for score, _, _ in scored)
+        score_window = 2.0 if fully_compatible else 4.0
+        best_candidates = [
+            font_path for score, _, font_path in scored
+            if score >= best_score - score_window
+        ]
+
+        if use_round_robin:
+            idx = self._font_index % len(best_candidates)
+            self._font_index += 1
+            return best_candidates[idx]
+
+        return random.choice(best_candidates)
+
+    def _build_fallback_families(
+        self,
+        text: str,
+        primary_path: Optional[str],
+        allow_system_fallback: bool,
+    ) -> List[str]:
+        """Build a deduplicated local-first fallback chain."""
+        scored = []
+        for font_path in self.fonts:
+            if font_path == primary_path:
+                continue
+            score, covered_chars = self._score_font_for_text(font_path, text, self.can_render(font_path, text))
+            scored.append((score, covered_chars, self.fonts[font_path]['family']))
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        seen = set()
+        families: List[str] = []
+        for _, _, family in scored:
+            if family in seen:
+                continue
+            seen.add(family)
+            families.append(family)
+
+        if allow_system_fallback:
+            for family in SYSTEM_FALLBACK_FAMILIES:
+                if family not in seen:
+                    families.append(family)
+                    seen.add(family)
+
+        return families
+
+    def get_font_for_text(self, text: str, use_round_robin: bool = False) -> Tuple[str, List[str]]:
         """Select a primary font and build a fallback chain for `text`.
 
         Returns:
@@ -146,36 +298,32 @@ class FontCache:
         compatible = self.get_compatible_fonts(text)
 
         if compatible:
-            primary_compatible = [f for f in compatible if self.fonts[f]['is_primary']]
-            if primary_compatible:
-                compatible = primary_compatible
-
-            if use_round_robin:
-                idx = self._font_index % len(compatible)
-                self._font_index += 1
-                selected = compatible[idx]
-            else:
-                selected = random.choice(compatible)
-
+            selected = self._pick_font(compatible, text, fully_compatible=True, use_round_robin=use_round_robin)
             primary_family = self.fonts[selected]['family']
+            fallback_families = self._build_fallback_families(
+                text=text,
+                primary_path=selected,
+                allow_system_fallback=False,
+            )
         else:
-            if self.primary_fonts:
-                if use_round_robin:
-                    idx = self._font_index % len(self.primary_fonts)
-                    self._font_index += 1
-                    selected = self.primary_fonts[idx]
-                else:
-                    selected = random.choice(self.primary_fonts)
+            selected = self._pick_font(
+                list(self.fonts.keys()),
+                text,
+                fully_compatible=False,
+                use_round_robin=use_round_robin,
+            )
+
+            if selected is not None:
                 primary_family = self.fonts[selected]['family']
+                fallback_families = self._build_fallback_families(
+                    text=text,
+                    primary_path=selected,
+                    allow_system_fallback=True,
+                )
             else:
                 primary_family = "Noto Sans Malayalam"
+                fallback_families = SYSTEM_FALLBACK_FAMILIES.copy()
 
-        fallback_families = []
-        for path, data in self.fonts.items():
-            if data['family'] != primary_family:
-                fallback_families.append(data['family'])
-
-        fallback_families.extend(["Noto Sans Malayalam", "Noto Sans", "DejaVu Sans", "sans-serif"])
         return primary_family, fallback_families
 
     def get_all_families(self) -> List[str]:

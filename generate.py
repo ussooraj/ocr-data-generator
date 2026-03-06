@@ -46,6 +46,7 @@ from engine.stream_sampler import (
     print_stats,
 )
 from engine.validator import verify_corpus, print_validation_report
+from engine.validator import flatten_config_chars
 
 
 # --- Config loading ---
@@ -94,6 +95,27 @@ def get_memory_usage_mb() -> float:
         return 0.0
 
 
+def audit_corpus_config(allowed_chars: set, corpus_cfg: Dict) -> None:
+    """Fail fast on config issues that make coverage impossible."""
+    configured_boost_chars = flatten_config_chars(corpus_cfg.get('rare_chars'))
+    missing_from_dict = sorted(configured_boost_chars - allowed_chars, key=ord)
+    if missing_from_dict:
+        raise ValueError(
+            "Configured boost chars missing from active dictionary: "
+            + ", ".join(f"'{c}' (U+{ord(c):04X})" for c in missing_from_dict)
+        )
+
+    for section_name in ('distribution', 'lengths'):
+        section = corpus_cfg.get(section_name, {})
+        if not section:
+            continue
+        total = sum(float(value) for value in section.values())
+        if not 0.99 <= total <= 1.01:
+            raise ValueError(
+                f"Config section '{section_name}' must sum to 1.0, got {total:.4f}"
+            )
+
+
 # --- Phase 1: Corpus processing ---
 
 def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
@@ -125,6 +147,7 @@ def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
     print(f"\n Loading character dictionary: {char_dict}")
     allowed_chars = load_allowed_chars(char_dict)
     print(f"   Loaded {len(allowed_chars)} allowed characters")
+    audit_corpus_config(allowed_chars, corpus_cfg)
 
     # 2. Synthesize
     sources = corpus_cfg.get('sources', {})
@@ -136,6 +159,9 @@ def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
         allowed_chars=allowed_chars,
         rare_chars_config=corpus_cfg.get('rare_chars', {}),
         target_synthetic_count=synthetic_count,
+        synthetic_mix=corpus_cfg.get('synthetic_mix'),
+        lengths=corpus_cfg.get('lengths'),
+        max_chars=corpus_cfg.get('length_thresholds', {}).get('long_max', 50),
         seed=seed,
     )
 
@@ -173,6 +199,7 @@ def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
         max_chars=long_max,
         short_max=short_max,
         medium_max=medium_max,
+        coverage_config=corpus_cfg.get('coverage'),
         seed=seed,
         synthetic_chunks=synthetic_chunks,
     )
@@ -188,6 +215,7 @@ def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
         max_text_length=long_max,
         target_distribution=distribution,
         rare_chars_config=corpus_cfg.get('rare_chars'),
+        coverage_config=corpus_cfg.get('coverage'),
     )
     print_validation_report(report)
 

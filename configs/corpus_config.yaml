@@ -2,9 +2,20 @@
 target_size: 128000 
 
 rare_chars:
-  malayalam: ["ൄ", "ൺ", "ഝ", "ഢ", "ഥ", "ഫ", "ഭ", "ഞ", "ഴ", "ങ", "ഘ", "ഛ", "ഋ"]
-  symbols: ["/", "%", "₹", "≤", "≥", "≠", "∴", "⊂", "÷", "°", "±"]
-  digits: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  malayalam: ["ൄ", "ൺ", "ഝ", "ഢ", "ഘ", "ഛ", "ഋ"]
+  symbols: ["/", "%", "₹", "≤", "≥", "≠", "∴", "÷", "°", "±"]
+
+coverage:
+  min_dict_occurrences: 1
+  boost_target_ratio: 0.0015
+  missing_target_ratio: 0.003
+  max_adjustment_fraction: 0.20
+  grouped_entry_max_chars: 40
+
+synthetic_mix:
+  rare: 0.40
+  numbers: 0.35
+  symbols: 0.25
 
 distribution:
   malayalam_only: 0.35

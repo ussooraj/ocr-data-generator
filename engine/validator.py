@@ -1,7 +1,28 @@
 """Pre-render corpus validator."""
 
+import math
 from typing import Dict, List, Set, Optional
 from collections import Counter
+
+
+def flatten_config_chars(char_config: Optional[Dict]) -> Set[str]:
+    """Flatten a nested character config into a single set."""
+    flat = set()
+    if not char_config:
+        return flat
+
+    for chars in char_config.values():
+        if isinstance(chars, list):
+            flat.update(chars)
+    return flat
+
+
+def compute_dynamic_rare_target(total_entries: int, coverage_config: Optional[Dict] = None) -> int:
+    """Return the dynamic minimum count for configured boost characters."""
+    coverage_cfg = coverage_config or {}
+    base_min = max(1, int(coverage_cfg.get('min_dict_occurrences', 1)))
+    ratio = float(coverage_cfg.get('boost_target_ratio', 0.0015))
+    return max(base_min, math.ceil(total_entries * ratio))
 
 
 def verify_corpus(
@@ -10,7 +31,7 @@ def verify_corpus(
     max_text_length: int = 60,
     target_distribution: Optional[Dict[str, float]] = None,
     rare_chars_config: Optional[Dict] = None,
-    min_rare_count: int = 500,
+    coverage_config: Optional[Dict] = None,
     tolerance: float = 0.05,
 ) -> Dict:
     """Validate the balanced corpus for training readiness.
@@ -34,6 +55,14 @@ def verify_corpus(
     if not corpus:
         errors.append("Corpus is empty")
         return {'valid': False, 'errors': errors, 'warnings': warnings, 'stats': stats}
+
+    configured_chars = flatten_config_chars(rare_chars_config)
+    missing_from_dict = sorted(configured_chars - allowed_chars, key=ord)
+    if missing_from_dict:
+        errors.append(
+            "Configured boost chars missing from active dictionary: "
+            + ", ".join(f"'{c}' (U+{ord(c):04X})" for c in missing_from_dict)
+        )
 
     # Check 1: character validity
     invalid_chars = Counter()
@@ -109,14 +138,10 @@ def verify_corpus(
         stats['category_distribution'] = dict(actual_dist)
 
     # Check 4: rare character coverage
-    if rare_chars_config:
-        all_rare = set()
-        for category, chars in rare_chars_config.items():
-            if isinstance(chars, list):
-                all_rare.update(chars)
-
+    if configured_chars:
+        min_rare_count = compute_dynamic_rare_target(len(corpus), coverage_config)
         rare_stats = {}
-        for rc in all_rare:
+        for rc in sorted(configured_chars, key=ord):
             count = char_frequency.get(rc, 0)
             rare_stats[rc] = count
 
@@ -130,7 +155,8 @@ def verify_corpus(
 
     # Check 5: dict.txt coverage
     chars_in_corpus = set(char_frequency.keys())
-    chars_not_in_corpus = allowed_chars - chars_in_corpus - {' '}
+    non_space_allowed = allowed_chars - {' '}
+    chars_not_in_corpus = non_space_allowed - chars_in_corpus
 
     if chars_not_in_corpus:
         missing_display = [f"'{c}' (U+{ord(c):04X})" for c in sorted(chars_not_in_corpus, key=ord)]
@@ -147,7 +173,10 @@ def verify_corpus(
                 + ", ".join(missing_display)
             )
 
-    stats['dict_coverage'] = f"{len(chars_in_corpus)}/{len(allowed_chars)}"
+    stats['dict_coverage'] = f"{len(chars_in_corpus)}/{len(non_space_allowed)}"
+    stats['configured_boost_chars'] = len(configured_chars)
+    if configured_chars:
+        stats['dynamic_rare_target'] = compute_dynamic_rare_target(len(corpus), coverage_config)
 
     if stats['empty_entries'] > 0:
         warnings.append(f"{stats['empty_entries']} empty entries in corpus")

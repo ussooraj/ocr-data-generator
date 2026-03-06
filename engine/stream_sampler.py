@@ -8,14 +8,15 @@ being in the final set.
 
 import gc
 import json
+import math
 import random
 import time
+import unicodedata
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 from collections import Counter, defaultdict
 
 from core.text_utils import (
-    load_allowed_chars,
     clean_text,
     detect_script_type,
     get_length_bucket,
@@ -32,13 +33,35 @@ def compute_quotas(
     lengths: Dict[str, float],
 ) -> Dict[tuple, int]:
     """Compute per-bucket quotas from distribution x length allocations."""
-    quotas = {}
+    weights = {}
     for script_type, script_frac in distribution.items():
         for length_bucket, length_frac in lengths.items():
-            quota = int(target_size * script_frac * length_frac)
-            quota = max(quota, 1)
-            quotas[(script_type, length_bucket)] = quota
-    return quotas
+            weights[(script_type, length_bucket)] = float(script_frac) * float(length_frac)
+    return _largest_remainder_allocation(target_size, weights)
+
+
+def _largest_remainder_allocation(total: int, weights: Dict[Tuple[str, str], float]) -> Dict[Tuple[str, str], int]:
+    """Allocate integer counts while preserving the exact total."""
+    if total <= 0 or not weights:
+        return {key: 0 for key in weights}
+
+    total_weight = sum(max(0.0, weight) for weight in weights.values())
+    if total_weight <= 0:
+        return {key: 0 for key in weights}
+
+    exact = {key: total * (max(0.0, weight) / total_weight) for key, weight in weights.items()}
+    allocation = {key: int(math.floor(value)) for key, value in exact.items()}
+    remainder = total - sum(allocation.values())
+
+    ranked = sorted(
+        weights,
+        key=lambda key: (exact[key] - allocation[key], exact[key], key),
+        reverse=True,
+    )
+    for key in ranked[:remainder]:
+        allocation[key] += 1
+
+    return allocation
 
 
 # --- Script type mapping ---
@@ -60,6 +83,15 @@ def _classify_chunk(text: str, rare_chars_flat: Set[str]) -> str:
     return _SCRIPT_TO_BUCKET.get(script, 'symbol_heavy')
 
 
+def _classify_entry(text: str, source: str) -> str:
+    """Classify text into its primary sampling bucket."""
+    if source.startswith('synthetic_rare') or source.startswith('synthetic_coverage'):
+        return 'rare_char_focus'
+
+    script = detect_script_type(text)
+    return _SCRIPT_TO_BUCKET.get(script, 'symbol_heavy')
+
+
 def _flatten_rare_chars(rare_chars_config: Optional[Dict]) -> Set[str]:
     """Flatten nested rare_chars config groups into a single set."""
     if not rare_chars_config:
@@ -71,113 +103,265 @@ def _flatten_rare_chars(rare_chars_config: Optional[Dict]) -> Set[str]:
     return flat
 
 
-# --- Rare character guarantee ---
+def _coverage_target_for_char(
+    char: str,
+    current_count: int,
+    target_size: int,
+    boost_chars: Set[str],
+    coverage_config: Optional[Dict],
+) -> Tuple[int, int]:
+    """Return mandatory and boost targets for a character."""
+    coverage_cfg = coverage_config or {}
+    base_target = max(1, int(coverage_cfg.get('min_dict_occurrences', 1)))
+    boost_target = max(base_target, math.ceil(target_size * float(coverage_cfg.get('boost_target_ratio', 0.0015))))
+    missing_target = max(base_target, math.ceil(target_size * float(coverage_cfg.get('missing_target_ratio', 0.003))))
 
-def _guarantee_rare_chars(
-    corpus: List[Dict],
-    rare_chars_flat: Set[str],
+    mandatory_target = base_target
+    dynamic_target = base_target
+    if current_count == 0:
+        dynamic_target = missing_target
+    elif char in boost_chars:
+        dynamic_target = boost_target
+
+    return mandatory_target, dynamic_target
+
+
+def _coverage_category_for_char(char: str) -> str:
+    """Map a character to the least disruptive synthetic coverage bucket."""
+    if ord(char) < 128 and char.isalpha():
+        return 'english_only'
+    if char.isdigit() or ord(char) < 128 or char in {'₹', '€', '£', '¥', '©', '®', '°', '±', '÷', '∴', '≈', '≠', '≤', '≥', '।', '॥'}:
+        return 'symbol_heavy'
+    return 'rare_char_focus'
+
+
+def _coverage_token_for_char(char: str) -> str:
+    """Create a compact structural carrier for a character."""
+    codepoint = ord(char)
+    category = unicodedata.category(char)
+
+    if 0x0D00 <= codepoint <= 0x0D7F:
+        if category.startswith('M'):
+            return f"ക{char}"
+        if 0x0D58 <= codepoint <= 0x0D5E or 0x0D70 <= codepoint <= 0x0D78:
+            return f"1 {char} 2"
+        return char
+
+    if char in {'≤', '≥', '≠', '±', '÷', '∴', '≈'}:
+        return f"1 {char} 2"
+    if char == '₹':
+        return f"{char} 1"
+
+    return char
+
+
+def _build_coverage_entries(
+    char_occurrences: List[str],
     allowed_chars: Set[str],
-    rng: random.Random,
-    min_per_char: int = 500,
+    short_max: int,
+    medium_max: int,
+    max_chars: int,
+    coverage_config: Optional[Dict],
+    max_entries: Optional[int] = None,
 ) -> List[Dict]:
-    """Guarantee minimum occurrences for every rare char in the corpus.
+    """Pack coverage characters into grouped synthetic entries."""
+    if not char_occurrences:
+        return []
 
-    Generation strategies:
-        - Symbols: paired with numbers (e.g. "125 / 5", "45deg")
-        - Malayalam rare chars: paired with common syllables
-        - Digits: embedded in number patterns
-    """
-    if not rare_chars_flat:
-        return corpus
+    grouped_max = min(max_chars, int((coverage_config or {}).get('grouped_entry_max_chars', 40)))
+    by_category = defaultdict(list)
+    for char in char_occurrences:
+        by_category[_coverage_category_for_char(char)].append(char)
 
-    char_counts = Counter()
-    for entry in corpus:
-        for c in entry['text']:
-            if c in rare_chars_flat:
-                char_counts[c] += 1
+    entries = []
+    for category in ('english_only', 'symbol_heavy', 'rare_char_focus'):
+        chars = by_category.get(category, [])
+        if not chars:
+            continue
 
-    deficient = {}
-    for c in rare_chars_flat:
-        count = char_counts.get(c, 0)
-        if count < min_per_char:
-            deficient[c] = min_per_char - count
+        tokens: List[str] = []
+        current_len = 0
+        for char in chars:
+            token = _coverage_token_for_char(char)
+            add_len = len(token) + (1 if tokens else 0)
+            if tokens and current_len + add_len > grouped_max:
+                text = clean_text(' '.join(tokens), allowed_chars)
+                if text:
+                    entries.append({
+                        'text': text,
+                        'script_type': detect_script_type(text),
+                        'length_bucket': get_length_bucket(len(text), short_max, medium_max),
+                        'source': 'synthetic_coverage',
+                        'category': category,
+                    })
+                    if max_entries is not None and len(entries) >= max_entries:
+                        return entries
+                tokens = []
+                current_len = 0
 
-    if not deficient:
-        return corpus
+            tokens.append(token)
+            current_len += add_len
 
-    print(f"\n  Rare char guarantee: {len(deficient)} chars below {min_per_char} minimum")
-
-    ml_fragments = ['ക', 'കേ', 'അ', 'ഇ', 'ഉ', 'എ', 'ഒ', 'പ', 'മ', 'ന', 'ല',
-                    'വ', 'ര', 'ത', 'സ', 'യ', 'ശ', 'ജ', 'ദ', 'ബ', 'ഗ',
-                    'കള', 'ങ്ങ', 'ന്ന', 'ക്ക', 'ത്ത', 'പ്പ']
-    en_fragments = ['the', 'and', 'for', 'with', 'from', 'has', 'are', 'was',
-                    'not', 'but', 'all', 'can', 'had', 'her', 'one', 'our']
-
-    ml_fragments = [w for w in ml_fragments if all(c in allowed_chars for c in w)]
-    en_fragments = [w for w in en_fragments if all(c in allowed_chars for c in w)]
-
-    generated = []
-
-    for char, needed in deficient.items():
-        is_malayalam = 0x0D00 <= ord(char) <= 0x0D7F
-        is_digit = char.isdigit()
-
-        for _ in range(needed):
-            if is_malayalam and ml_fragments:
-                n_parts = rng.randint(1, 4)
-                parts = [rng.choice(ml_fragments) for _ in range(n_parts)]
-                insert_pos = rng.randint(0, len(parts))
-                parts.insert(insert_pos, char)
-                text = ' '.join(parts)
-            elif is_digit:
-                pattern = rng.choice([
-                    lambda c: f"{c}{rng.randint(0,9)}{rng.randint(0,9)}",
-                    lambda c: f"{rng.randint(1,99)}{c}{rng.randint(0,9)}",
-                    lambda c: f"No. {c}{rng.randint(10,99)}",
-                    lambda c: f"{c},{rng.randint(100,999)}",
-                    lambda c: f"Page {c}{rng.randint(0,9)}",
-                ])
-                text = pattern(char)
-            else:
-                pattern = rng.choice([
-                    lambda c: f"{rng.randint(1,100)} {c} {rng.randint(1,100)}",
-                    lambda c: f"{rng.randint(1,999)}{c}",
-                    lambda c: f"{c} {rng.randint(1,50)}",
-                    lambda c: f"{rng.randint(1,100)} {c} {rng.randint(1,100)} {c}",
-                    lambda c: f"({c}{rng.randint(1,99)})",
-                ])
-                text = pattern(char)
-
-            text = ''.join(c for c in text if c in allowed_chars or c == ' ')
-            text = ' '.join(text.split())
-
-            if text and len(text) <= 50:
-                generated.append({
+        if tokens:
+            text = clean_text(' '.join(tokens), allowed_chars)
+            if text:
+                entries.append({
                     'text': text,
                     'script_type': detect_script_type(text),
-                    'length_bucket': get_length_bucket(len(text)),
-                    'source': 'synthetic_rare_guarantee',
-                    'category': 'rare_char_focus',
+                    'length_bucket': get_length_bucket(len(text), short_max, medium_max),
+                    'source': 'synthetic_coverage',
+                    'category': category,
                 })
+                if max_entries is not None and len(entries) >= max_entries:
+                    return entries
 
-    if not generated:
+    return entries
+
+
+def _select_replacement_indices(
+    corpus: List[Dict],
+    required: int,
+    distribution: Optional[Dict[str, float]],
+    rng: random.Random,
+) -> List[int]:
+    """Pick replacement slots with minimal impact on category balance."""
+    if required <= 0:
+        return []
+
+    selected: List[int] = []
+    used = set()
+
+    def add_indices(indices: List[int]) -> None:
+        for idx in indices:
+            if idx in used:
+                continue
+            used.add(idx)
+            selected.append(idx)
+            if len(selected) >= required:
+                return
+
+    add_indices([i for i, entry in enumerate(corpus) if entry.get('source') == 'padding' or entry.get('category') == 'padding'])
+    if len(selected) >= required:
+        return selected
+
+    actual_counts = Counter(entry.get('category', entry.get('script_type', 'unknown')) for entry in corpus)
+    target_counts = {}
+    if distribution:
+        weights = {(category, 'all'): float(weight) for category, weight in distribution.items()}
+        target_counts = {category: count for (category, _), count in _largest_remainder_allocation(len(corpus), weights).items()}
+
+    surplus_categories = []
+    for category, count in actual_counts.items():
+        target_count = target_counts.get(category, 0)
+        surplus = max(0, count - target_count)
+        if surplus > 0:
+            surplus_categories.append((category, surplus))
+
+    surplus_categories.sort(key=lambda item: (item[1], item[0]), reverse=True)
+    for category, _ in surplus_categories:
+        synthetic_first = [
+            i for i, entry in enumerate(corpus)
+            if i not in used
+            and entry.get('category') == category
+            and str(entry.get('source', '')).startswith('synthetic')
+        ]
+        add_indices(synthetic_first)
+        if len(selected) >= required:
+            return selected
+
+        same_category = [
+            i for i, entry in enumerate(corpus)
+            if i not in used and entry.get('category') == category
+        ]
+        add_indices(same_category)
+        if len(selected) >= required:
+            return selected
+
+    fallback_synthetic = [
+        i for i, entry in enumerate(corpus)
+        if i not in used and str(entry.get('source', '')).startswith('synthetic')
+    ]
+    add_indices(fallback_synthetic)
+    if len(selected) >= required:
+        return selected
+
+    fallback_all = [i for i in range(len(corpus)) if i not in used]
+    rng.shuffle(fallback_all)
+    add_indices(fallback_all)
+    return selected
+
+
+def _apply_coverage_plan(
+    corpus: List[Dict],
+    allowed_chars: Set[str],
+    target_size: int,
+    rare_chars_config: Optional[Dict],
+    coverage_config: Optional[Dict],
+    distribution: Optional[Dict[str, float]],
+    short_max: int,
+    medium_max: int,
+    max_chars: int,
+    rng: random.Random,
+) -> List[Dict]:
+    """Guarantee full dictionary coverage, then spend remaining budget on boosts."""
+    boost_chars = _flatten_rare_chars(rare_chars_config) & allowed_chars
+    non_space_chars = sorted(allowed_chars - {' '}, key=ord)
+    char_counts = Counter(c for entry in corpus for c in entry['text'] if not c.isspace())
+
+    mandatory_occurrences: List[str] = []
+    boost_occurrences: List[str] = []
+    for char in non_space_chars:
+        current = char_counts.get(char, 0)
+        mandatory_target, dynamic_target = _coverage_target_for_char(
+            char,
+            current,
+            target_size,
+            boost_chars,
+            coverage_config,
+        )
+
+        mandatory_occurrences.extend([char] * max(0, mandatory_target - current))
+        boost_occurrences.extend([char] * max(0, dynamic_target - max(current, mandatory_target)))
+
+    mandatory_entries = _build_coverage_entries(
+        mandatory_occurrences,
+        allowed_chars,
+        short_max,
+        medium_max,
+        max_chars,
+        coverage_config,
+    )
+
+    max_adjustments = max(len(mandatory_entries), math.ceil(target_size * float((coverage_config or {}).get('max_adjustment_fraction', 0.20))))
+    remaining_budget = max(0, max_adjustments - len(mandatory_entries))
+    boost_entries = _build_coverage_entries(
+        boost_occurrences,
+        allowed_chars,
+        short_max,
+        medium_max,
+        max_chars,
+        coverage_config,
+        max_entries=remaining_budget,
+    )
+
+    planned_entries = mandatory_entries + boost_entries
+    if not planned_entries:
         return corpus
 
-    # Replace padding entries first, then oversampled entries
-    replaceable_indices = [i for i, e in enumerate(corpus) if e.get('source') == 'padding']
+    replacement_indices = _select_replacement_indices(corpus, len(planned_entries), distribution, rng)
+    for replacement_idx, coverage_entry in zip(replacement_indices, planned_entries):
+        corpus[replacement_idx] = coverage_entry
 
-    if len(replaceable_indices) < len(generated):
-        other_indices = [i for i in range(len(corpus)) if i not in set(replaceable_indices)]
-        rng.shuffle(other_indices)
-        replaceable_indices.extend(other_indices[:len(generated) - len(replaceable_indices)])
+    if len(boost_occurrences) > 0 and len(boost_entries) < len(_build_coverage_entries(boost_occurrences, allowed_chars, short_max, medium_max, max_chars, coverage_config)):
+        print(
+            f"\n  [WARN] Coverage boost capped at {max_adjustments:,} replacements; "
+            "full dictionary coverage is preserved, extra boost targets may remain below goal."
+        )
 
-    replaced = 0
-    for gen_entry, idx in zip(generated, replaceable_indices):
-        corpus[idx] = gen_entry
-        replaced += 1
-
-    print(f"  Injected {replaced:,} rare char guarantee entries "
-          f"(replaced {replaced:,} padding/other entries)")
+    print(
+        f"\n  Coverage planner injected {len(planned_entries):,} grouped entries "
+        f"(mandatory={len(mandatory_entries):,}, boost={len(boost_entries):,})"
+    )
 
     return corpus
 
@@ -195,6 +379,7 @@ def stream_sample(
     max_chars: int = 60,
     short_max: int = 10,
     medium_max: int = 30,
+    coverage_config: Optional[Dict] = None,
     seed: int = 42,
     synthetic_chunks: Optional[List[Dict]] = None,
 ) -> List[Dict]:
@@ -221,7 +406,6 @@ def stream_sample(
             'long':   0.30,
         }
 
-    rare_chars_flat = _flatten_rare_chars(rare_chars_config)
     quotas = compute_quotas(target_size, distribution, lengths)
 
     total_quota = sum(quotas.values())
@@ -255,7 +439,7 @@ def stream_sample(
 
             total_chunks += 1
 
-            bucket_name = _classify_chunk(chunk_text, rare_chars_flat)
+            bucket_name = _classify_entry(chunk_text, 'raw_corpus')
             length_bucket = get_length_bucket(len(chunk_text), short_max, medium_max)
             script_type = detect_script_type(chunk_text)
             bucket_key = (bucket_name, length_bucket)
@@ -316,8 +500,9 @@ def stream_sample(
         synth_by_bucket = defaultdict(list)
         for chunk in synthetic_chunks:
             text = chunk.get('text', '')
-            bucket_name = _classify_chunk(text, rare_chars_flat)
-            length_bucket = get_length_bucket(len(text))
+            source = chunk.get('source', 'synthetic')
+            bucket_name = _classify_entry(text, source)
+            length_bucket = get_length_bucket(len(text), short_max, medium_max)
             bk = (bucket_name, length_bucket)
             synth_by_bucket[bk].append(chunk)
 
@@ -344,15 +529,16 @@ def stream_sample(
         synth_extra = 0
         for chunk in synthetic_chunks:
             text = chunk.get('text', '')
-            bucket_name = _classify_chunk(text, rare_chars_flat)
-            length_bucket = get_length_bucket(len(text))
+            source = chunk.get('source', 'synthetic')
+            bucket_name = _classify_entry(text, source)
+            length_bucket = get_length_bucket(len(text), short_max, medium_max)
             bk = (bucket_name, length_bucket)
             if bk in quotas and len(reservoirs[bk]) < quotas[bk]:
                 entry = {
                     'text': text,
                     'script_type': chunk.get('script_type', detect_script_type(text)),
-                    'length_bucket': chunk.get('length_bucket', get_length_bucket(len(text))),
-                    'source': chunk.get('source', 'synthetic'),
+                    'length_bucket': chunk.get('length_bucket', get_length_bucket(len(text), short_max, medium_max)),
+                    'source': source,
                     'category': bk[0],
                 }
                 reservoirs[bk].append(entry)
@@ -376,11 +562,17 @@ def stream_sample(
                 p['category'] = 'padding'
             corpus.extend(padding)
 
-    # Guarantee coverage of every character in dict.txt
-    min_occ = max(10, target_size // (len(allowed_chars) * 2))
-    corpus = _guarantee_rare_chars(
-        corpus, allowed_chars, allowed_chars, rng,
-        min_per_char=min(500, min_occ),
+    corpus = _apply_coverage_plan(
+        corpus=corpus,
+        allowed_chars=allowed_chars,
+        target_size=target_size,
+        rare_chars_config=rare_chars_config,
+        coverage_config=coverage_config,
+        distribution=distribution,
+        short_max=short_max,
+        medium_max=medium_max,
+        max_chars=max_chars,
+        rng=rng,
     )
 
     # Shuffle and assign sequential IDs

@@ -217,6 +217,8 @@ def generate_number_templates(
 def generate_symbol_texts(
     allowed_chars: Set[str],
     count: int = 2000,
+    length_mix: Optional[Dict[str, float]] = None,
+    max_chars: int = 60,
     seed: int = 42,
 ) -> List[Dict]:
     """Generate text chunks heavy on symbols and punctuation."""
@@ -228,20 +230,46 @@ def generate_symbol_texts(
     if not symbols:
         return []
 
+    if not length_mix:
+        length_mix = {
+            'short': 0.25,
+            'medium': 0.45,
+            'long': 0.30,
+        }
+
+    short_templates = [
+        lambda: ' '.join(rng.choice(symbols) for _ in range(rng.randint(2, 8))),
+        lambda: f"{rng.randint(1, 999)} {rng.choice(symbols)} {rng.randint(1, 999)}",
+        lambda: f"{rng.choice(symbols)} {rng.choice(symbols)} {rng.randint(1, 9999)}",
+    ]
+    medium_templates = [
+        lambda: f"Ref: {rng.randint(10,999)}/{rng.randint(1000,9999)} {rng.choice(symbols)} {rng.randint(10,999)}",
+        lambda: f"₹ {rng.randint(100,9999)} {rng.choice(symbols)} {rng.randint(1,99)}% {rng.choice(symbols)} {rng.randint(1,999)}",
+        lambda: f"{rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)}",
+        lambda: f"Code {rng.randint(100,999)} {rng.choice(symbols)} ID {rng.randint(1000,9999)} {rng.choice(symbols)} {rng.randint(10,99)}",
+    ]
+    long_templates = [
+        lambda: f"Inv {rng.randint(1000,9999)}/{rng.randint(10,99)} {rng.choice(symbols)} ₹ {rng.randint(1000,99999)} {rng.choice(symbols)} {rng.randint(1,99)}% {rng.choice(symbols)} Ref {rng.randint(100,999)}",
+        lambda: f"{rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)} {rng.choice(symbols)} {rng.randint(10,999)}",
+        lambda: f"Acct {rng.randint(1000,9999)} {rng.choice(symbols)} Page {rng.randint(1,999)} {rng.choice(symbols)} Total ₹ {rng.randint(1000,99999)} {rng.choice(symbols)} {rng.randint(1,12)}/{rng.randint(2000,2026)}",
+    ]
+
+    template_groups = {
+        'short': short_templates,
+        'medium': medium_templates,
+        'long': long_templates,
+    }
+
+    buckets = list(length_mix.keys())
+    weights = [max(0.0, float(length_mix[bucket])) for bucket in buckets]
+
     results = []
     for _ in range(count):
-        n_symbols = rng.randint(2, 8)
-        chosen = [rng.choice(symbols) for _ in range(n_symbols)]
-
-        if rng.random() < 0.5:
-            num = str(rng.randint(1, 9999))
-            insert_pos = rng.randint(0, len(chosen))
-            chosen.insert(insert_pos, num)
-
-        text = ' '.join(chosen)
+        target_bucket = rng.choices(buckets, weights=weights, k=1)[0]
+        text = rng.choice(template_groups[target_bucket])()
         text = clean_text(text, allowed_chars)
 
-        if text and len(text) <= 60:
+        if text and len(text) <= max_chars:
             results.append(_make_entry(text, 'synthetic_rules'))
 
     rng.shuffle(results)
@@ -267,6 +295,9 @@ def synthesize_all(
     allowed_chars: Set[str],
     rare_chars_config: Dict,
     target_synthetic_count: int,
+    synthetic_mix: Optional[Dict[str, float]] = None,
+    lengths: Optional[Dict[str, float]] = None,
+    max_chars: int = 60,
     seed: int = 42,
 ) -> List[Dict]:
     """Orchestrate all synthetic text generation.
@@ -276,9 +307,16 @@ def synthesize_all(
     """
     print(f"\nSYNTHESIZER: Generating {target_synthetic_count:,} synthetic chunks")
 
-    rare_count = int(target_synthetic_count * 0.40)
-    number_count = int(target_synthetic_count * 0.40)
-    symbol_count = target_synthetic_count - rare_count - number_count
+    if not synthetic_mix:
+        synthetic_mix = {
+            'rare': 0.40,
+            'numbers': 0.40,
+            'symbols': 0.20,
+        }
+
+    rare_count = int(target_synthetic_count * synthetic_mix.get('rare', 0.40))
+    number_count = int(target_synthetic_count * synthetic_mix.get('numbers', 0.40))
+    symbol_count = max(0, target_synthetic_count - rare_count - number_count)
 
     word_dict_words = load_word_dict(word_dict_path, allowed_chars)
 
@@ -292,7 +330,11 @@ def synthesize_all(
     )
 
     symbol_chunks = generate_symbol_texts(
-        allowed_chars, count=symbol_count, seed=seed + 2
+        allowed_chars,
+        count=symbol_count,
+        length_mix=lengths,
+        max_chars=max_chars,
+        seed=seed + 2,
     )
 
     all_synthetic = rare_chunks + number_chunks + symbol_chunks
