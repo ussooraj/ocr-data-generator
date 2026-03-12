@@ -5,10 +5,11 @@ and advanced degradations (elastic distortion, motion blur, bleed-through)
 to rendered text images.
 """
 
+import PIL.ImageOps
 import random
 import io
 import numpy as np
-from PIL import Image, ImageEnhance, ImageFilter, ImageDraw
+from PIL import Image, ImageEnhance, ImageFilter, ImageDraw, ImageOps
 from typing import Tuple
 
 
@@ -180,6 +181,12 @@ def apply_augmentations(image: Image.Image, cfg: dict) -> Image.Image:
                 opacity = int(150 * (1 - i / (h / 2)))
                 shadow_draw.line([(0, i), (w, i)], fill=255 - opacity)
         image = Image.composite(image, Image.new('RGB', (w, h), (0, 0, 0)), shadow_img)
+
+
+    # --- Inversion ---
+    inversion = aug.get('inversion', True)
+    if inversion and random.random() < 0.3:
+        image = ImageOps.invert(image)
 
     # --- Advanced degradations (requires OpenCV + SciPy) ---
 

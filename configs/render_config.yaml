@@ -39,6 +39,7 @@ augmentations:
   dilation: true
   dilation_strength: 0.5
   shadow: true
+  inversion: true
   texture_prob: 0.6
   texture_opacity: [0.6, 1.0]
   font_size_var: [0.9, 1.0]
