@@ -113,11 +113,15 @@ def apply_augmentations(image: Image.Image, cfg: dict) -> Image.Image:
 
     erosion = aug.get('erosion', True)
     if erosion and random.random() < 0.15:
-        image = image.filter(ImageFilter.MinFilter(3))
+        erosion_strength = aug.get('erosion_strength', 0.5)
+        eroded = image.filter(ImageFilter.MinFilter(3))
+        image = Image.blend(image, eroded, erosion_strength)
 
     dilation = aug.get('dilation', True)
     if dilation and random.random() < 0.15:
-        image = image.filter(ImageFilter.MaxFilter(3))
+        dilation_strength = aug.get('dilation_strength', 0.5)
+        dilated = image.filter(ImageFilter.MaxFilter(3))
+        image = Image.blend(image, dilated, dilation_strength)
 
     # --- Noise ---
 
