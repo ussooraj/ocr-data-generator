@@ -5,7 +5,6 @@ and advanced degradations (elastic distortion, motion blur, bleed-through)
 to rendered text images.
 """
 
-import PIL.ImageOps
 import random
 import io
 import numpy as np
