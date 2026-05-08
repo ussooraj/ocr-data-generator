@@ -76,7 +76,7 @@ Below are representative samples from the generated dataset, showing each lingui
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/your-org/M-Synth.git && cd M-Synth
+git clone https://github.com/ussooraj/M-Synth.git && cd M-Synth
 
 # 2. Create a virtual environment
 python -m venv .venv
