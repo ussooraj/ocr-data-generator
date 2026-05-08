@@ -1,7 +1,7 @@
 [project]
-name = "corpus-2-dataset"
+name = "M-Synth"
 version = "0.1.0"
-description = "Add your description here"
+description = "A synthetic OCR data generator for Malayalam and English"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

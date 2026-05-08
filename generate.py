@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Balanced Synthetic OCR Dataset Generator (v4).
+"""M-Synth: Multilingual Synthetic OCR Dataset Generator.
 
 Two-phase pipeline for generating training data for PaddleOCR:
     Phase 1: Stream corpus -> reservoir sample -> synthesize -> validate
