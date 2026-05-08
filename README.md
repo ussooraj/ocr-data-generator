@@ -57,7 +57,7 @@ Below are representative samples from the generated dataset, showing each lingui
 |:---:|:---:|
 | <img src="examples/ml-0000415.jpg" height="48" /> | **Malayalam** |
 | <img src="examples/ml-0000059.jpg" height="48" /> | **Malayalam** |
-| <img src="examples/en-0000345.jpg" height="48" /> | **English** |
+| <img src="examples/en-0000045.jpg" height="48" /> | **English** |
 | <img src="examples/en-0000512.jpg" height="48" /> | **English** |
 | <img src="examples/mix-0000108.jpg" height="48" /> | **Mixed** |
 | <img src="examples/mix-0000418.jpg" height="48" /> | **Mixed** |
