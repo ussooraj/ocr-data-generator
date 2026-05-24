@@ -35,6 +35,25 @@ def stream_corpus_lines(corpus_dir: Path) -> Generator[str, None, None]:
                     continue
 
 
+def stream_files_lines(file_paths: List[Path]) -> Generator[str, None, None]:
+    """Yield raw lines one at a time from a list of txt and jsonl files."""
+    for file_path in file_paths:
+        if file_path.suffix == '.txt':
+            with open(file_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    yield line
+        elif file_path.suffix == '.jsonl':
+            with open(file_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    try:
+                        data = json.loads(line)
+                        text = data.get('text', data.get('sentence', ''))
+                        if text:
+                            yield text
+                    except json.JSONDecodeError:
+                        continue
+
+
 def stream_chunks(
     corpus_dir: Path,
     allowed_chars: Set[str],

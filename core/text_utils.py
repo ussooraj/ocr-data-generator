@@ -30,14 +30,59 @@ _CHILLU_MAP = {
 }
 
 
-def canonicalize_malayalam(text: str) -> str:
-    for legacy_seq, atomic in _CHILLU_MAP.items():
-        text = text.replace(legacy_seq, atomic)
+class FilteringTable(dict):
+    """Dynamic translation table for highly optimized C-level character filtering."""
+    def __init__(self, allowed_chars: Set[str]):
+        super().__init__()
+        self.allowed_ords = {ord(c) for c in allowed_chars}
+        # Pre-fill standard ASCII characters to avoid __missing__ lookup overhead
+        for i in range(128):
+            c = chr(i)
+            if c in ' \t\n\r':
+                self[i] = 32 # ord(' ')
+            elif c in allowed_chars:
+                self[i] = i
+            else:
+                self[i] = None
 
-    text = text.replace('\u200D', '')   # Zero Width Joiner
-    text = text.replace('\u200C', '')   # Zero Width Non-Joiner
-    text = text.replace('\u200B', '')   # Zero Width Space
-    text = text.replace('\uFEFF', '')   # Byte Order Mark
+    def __missing__(self, key: int):
+        c = chr(key)
+        if c in ' \t\n\r':
+            val = 32
+        elif key in self.allowed_ords:
+            val = key
+        else:
+            val = None
+        self[key] = val
+        return val
+
+
+_TRANSLATION_TABLES = {}
+
+
+def get_filtering_table(allowed_chars: Set[str]) -> FilteringTable:
+    cache_key = id(allowed_chars)
+    if cache_key not in _TRANSLATION_TABLES:
+        _TRANSLATION_TABLES[cache_key] = FilteringTable(allowed_chars)
+    return _TRANSLATION_TABLES[cache_key]
+
+
+def canonicalize_malayalam(text: str) -> str:
+    if text.isascii():
+        return text
+
+    for legacy_seq, atomic in _CHILLU_MAP.items():
+        if legacy_seq in text:
+            text = text.replace(legacy_seq, atomic)
+
+    if '\u200D' in text:
+        text = text.replace('\u200D', '')   # Zero Width Joiner
+    if '\u200C' in text:
+        text = text.replace('\u200C', '')   # Zero Width Non-Joiner
+    if '\u200B' in text:
+        text = text.replace('\u200B', '')   # Zero Width Space
+    if '\uFEFF' in text:
+        text = text.replace('\uFEFF', '')   # Byte Order Mark
 
     return text
 
@@ -65,37 +110,37 @@ def clean_text(text: str, allowed_chars: Set[str]) -> str:
     if not text:
         return ""
 
-    text = unicodedata.normalize('NFC', text)
-    text = canonicalize_malayalam(text)
+    if not text.isascii():
+        text = unicodedata.normalize('NFC', text)
+        text = canonicalize_malayalam(text)
 
-    filtered_chars = []
-
-    for char in text:
-        if char in ' \t\n\r':
-            filtered_chars.append(' ')
-            continue
-
-        if char in allowed_chars:
-            filtered_chars.append(char)
-            continue
-
-    result = ''.join(filtered_chars)
-    result = _RE_H_WS.sub(' ', result)
-    return result.strip()
+    table = get_filtering_table(allowed_chars)
+    text = text.translate(table)
+    return _RE_H_WS.sub(' ', text).strip()
 
 
 def detect_script_type(text: str) -> str:
+    """Detect whether a chunk is malayalam, mixed, english, or symbol in a single C-speed pass."""
+    has_ml = False
+    has_en = False
+    has_symbol = False
 
-    has_ml = any(0x0D00 <= ord(c) <= 0x0D7F for c in text)
-    has_en = any(ord(c) < 128 and c.isalpha() for c in text)
-    has_digit = any(c.isdigit() for c in text)
-    has_symbol = any(not c.isalnum() and not c.isspace() for c in text)
+    for char in text:
+        o = ord(char)
+        if 0x0D00 <= o <= 0x0D7F:
+            has_ml = True
+        elif o < 128:
+            if (65 <= o <= 90) or (97 <= o <= 122):
+                has_en = True
+            elif o != 32 and not (48 <= o <= 57) and o not in (9, 10, 13):
+                has_symbol = True
+        else:
+            if not char.isalnum() and not char.isspace():
+                has_symbol = True
 
-    if has_ml and has_en:
-        return 'mixed'
-    elif has_ml:
-        return 'malayalam'
-    elif has_symbol and not has_en and not has_ml:
+    if has_ml:
+        return 'mixed' if has_en else 'malayalam'
+    elif has_symbol and not has_en:
         return 'symbol'
     else:
         return 'english'
