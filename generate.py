@@ -19,6 +19,7 @@ import argparse
 import gc
 import io
 import json
+import multiprocessing
 import os
 import random
 import sys
@@ -116,9 +117,85 @@ def audit_corpus_config(allowed_chars: set, corpus_cfg: Dict) -> None:
             )
 
 
+def system_safety_check(cfg_workers: Optional[int], no_parallel: bool) -> int:
+    """Detect processor cores/threads and memory constraints.
+    
+    Returns:
+        The safe and optimal number of workers to use.
+    """
+    try:
+        import psutil
+        has_psutil = True
+    except ImportError:
+        has_psutil = False
+
+    if not has_psutil:
+        print("\n" + "=" * 60)
+        print("SYSTEM ENVIRONMENT SAFETY CHECK")
+        print("=" * 60)
+        print("  [WARN] psutil not installed. Running in single-threaded fallback mode.")
+        print("=" * 60 + "\n")
+        return 1
+
+    # 1. Core detection
+    logical_cores = psutil.cpu_count(logical=True) or 1
+    physical_cores = psutil.cpu_count(logical=False) or logical_cores
+
+    # 2. Memory detection
+    mem = psutil.virtual_memory()
+    total_mem_gb = mem.total / (1024 ** 3)
+    available_mem_gb = mem.available / (1024 ** 3)
+
+    print("\n" + "=" * 60)
+    print("SYSTEM ENVIRONMENT SAFETY CHECK")
+    print("=" * 60)
+    print(f"  CPU Cores:    {physical_cores} physical, {logical_cores} logical threads")
+    print(f"  System RAM:   {total_mem_gb:.1f} GB total, {available_mem_gb:.1f} GB available")
+
+    if no_parallel:
+        print("  Parallelism:  DISABLED (forces single-threaded)")
+        print("=" * 60 + "\n")
+        return 1
+
+    # Calculate recommended workers: default to physical_cores to avoid excessive resource contention
+    default_workers = max(1, physical_cores)
+    requested_workers = cfg_workers if cfg_workers is not None else default_workers
+
+    # Check RAM safety: Estimate 150 MB per worker process for Phase 2 rendering
+    estimated_ram_per_worker_mb = 150
+    estimated_total_ram_mb = requested_workers * estimated_ram_per_worker_mb
+    available_ram_mb = mem.available / (1024 * 1024)
+
+    safe_workers = requested_workers
+
+    # Safety Check 1: Exceeding logical threads
+    if requested_workers > logical_cores:
+        print(f"  [WARN] Requested workers ({requested_workers}) exceeds logical cores ({logical_cores}).")
+        safe_workers = min(safe_workers, logical_cores)
+
+    # Safety Check 2: Exceeding available RAM
+    if estimated_total_ram_mb > available_ram_mb * 0.8: # leave 20% memory buffer
+        max_safe_ram_mb = available_ram_mb * 0.8
+        max_safe_workers = max(1, int(max_safe_ram_mb // estimated_ram_per_worker_mb))
+
+        print(f"  [WARN] High memory pressure detected!")
+        print(f"         Requested {requested_workers} workers require ~{estimated_total_ram_mb:.0f} MB RAM.")
+        print(f"         Only {available_ram_mb:.0f} MB RAM is currently available.")
+        print(f"         Auto-adjusting workers to {max_safe_workers} for safety.")
+        safe_workers = min(safe_workers, max_safe_workers)
+
+    if safe_workers != requested_workers:
+        print(f"  Workers:      {requested_workers} requested -> adjusted to {safe_workers} for safety")
+    else:
+        print(f"  Parallelism:  ENABLED ({safe_workers} workers)")
+
+    print("=" * 60 + "\n")
+    return safe_workers
+
+
 # --- Phase 1: Corpus processing ---
 
-def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
+def run_phase1(cfg: Dict, target_size: int, workers: int = 1) -> List[Dict]:
     """Phase 1: Build balanced corpus via single-pass reservoir sampling.
 
     Steps:
@@ -202,6 +279,7 @@ def run_phase1(cfg: Dict, target_size: int) -> List[Dict]:
         coverage_config=corpus_cfg.get('coverage'),
         seed=seed,
         synthetic_chunks=synthetic_chunks,
+        workers=workers,
     )
 
     del synthetic_chunks
@@ -372,12 +450,50 @@ def render_single(
     return (filename, image_bytes, text)
 
 
+_worker_font_cache = None
+_worker_backgrounds = None
+_worker_render_cfg = None
+_worker_images_dir = None
+
+
+def init_render_worker(fonts_dir: str, backgrounds: List[Path], render_cfg: Dict, images_dir: Path):
+    """Initialize process-level Pango/Cairo FontCache and configs once per subprocess."""
+    global _worker_font_cache, _worker_backgrounds, _worker_render_cfg, _worker_images_dir
+    _worker_font_cache = get_font_cache(fonts_dir)
+    _worker_backgrounds = backgrounds
+    _worker_render_cfg = render_cfg
+    _worker_images_dir = images_dir
+
+
+def render_worker_task(task_args: Tuple[int, str]) -> Optional[Tuple[str, str]]:
+    """Worker task to render and save a single text image directly to disk."""
+    idx, text = task_args
+    global _worker_font_cache, _worker_backgrounds, _worker_render_cfg, _worker_images_dir
+    try:
+        filename, image_bytes, text = render_single(
+            idx=idx,
+            text=text,
+            font_cache=_worker_font_cache,
+            backgrounds=_worker_backgrounds,
+            render_cfg=_worker_render_cfg,
+        )
+
+        image_path = _worker_images_dir / filename
+        with open(image_path, 'wb') as f:
+            f.write(image_bytes)
+
+        return (f"images/{filename}", text)
+    except Exception:
+        return None
+
+
 def run_phase2(
     cfg: Dict,
     corpus: Optional[List[Dict]] = None,
     num_samples: Optional[int] = None,
+    workers: int = 1,
 ) -> Dict:
-    """Phase 2: Render images from balanced corpus (single-threaded).
+    """Phase 2: Render images from balanced corpus (multiprocess-safe).
 
     If ``corpus`` is None, loads from output/balanced_corpus.json.
     """
@@ -398,7 +514,7 @@ def run_phase2(
     np.random.seed(seed)
 
     print(f"\n{'='*60}")
-    print(f"PHASE 2: IMAGE RENDERING (single-threaded)")
+    print(f"PHASE 2: IMAGE RENDERING (parallel: {workers} workers)" if workers > 1 else f"PHASE 2: IMAGE RENDERING (single-threaded)")
     print(f"{'='*60}")
 
     img_cfg = render_cfg.get('image', {})
@@ -430,35 +546,58 @@ def run_phase2(
 
     img_format = render_cfg.get('image', {}).get('format', 'jpg').lower()
 
-    print(f"\n  Rendering {len(corpus):,} images (single-threaded)")
-    print(f"  Memory: {get_memory_usage_mb():.1f} MB")
-
     labels = []
 
-    for i, entry in enumerate(tqdm(corpus, desc="Rendering")):
-        idx = entry.get('id', i + 1)
-        text = entry['text']
+    if workers <= 1:
+        print(f"\n  Rendering {len(corpus):,} images (single-threaded)")
+        print(f"  Memory: {get_memory_usage_mb():.1f} MB")
 
-        try:
-            filename, image_bytes, text = render_single(
-                idx=idx,
-                text=text,
-                font_cache=font_cache,
-                backgrounds=backgrounds,
-                render_cfg=render_cfg,
-            )
+        for i, entry in enumerate(tqdm(corpus, desc="Rendering")):
+            idx = entry.get('id', i + 1)
+            text = entry['text']
 
-            image_path = images_dir / filename
-            with open(image_path, 'wb') as f:
-                f.write(image_bytes)
+            try:
+                filename, image_bytes, text = render_single(
+                    idx=idx,
+                    text=text,
+                    font_cache=font_cache,
+                    backgrounds=backgrounds,
+                    render_cfg=render_cfg,
+                )
 
-            labels.append((f"images/{filename}", text))
-        except Exception as e:
-            print(f"\n  [WARN] Failed to render entry {idx}: {e}")
-            continue
+                image_path = images_dir / filename
+                with open(image_path, 'wb') as f:
+                    f.write(image_bytes)
 
-        if i > 0 and i % 5000 == 0:
-            gc.collect()
+                labels.append((f"images/{filename}", text))
+            except Exception as e:
+                print(f"\n  [WARN] Failed to render entry {idx}: {e}")
+                continue
+
+            if i > 0 and i % 5000 == 0:
+                gc.collect()
+    else:
+        print(f"\n  Rendering {len(corpus):,} images (parallel: {workers} workers)")
+        print(f"  Memory: {get_memory_usage_mb():.1f} MB")
+
+        # Spawn context for pygobject safety
+        ctx = multiprocessing.get_context('spawn')
+
+        tasks = []
+        for i, entry in enumerate(corpus):
+            idx = entry.get('id', i + 1)
+            text = entry['text']
+            tasks.append((idx, text))
+
+        initargs = (fonts_dir, backgrounds, render_cfg, images_dir)
+        with ctx.Pool(processes=workers, initializer=init_render_worker, initargs=initargs) as pool:
+            # Chunksize is auto-tuned to prevent heavy IPC serialization overhead
+            chunksize = min(50, max(1, len(corpus) // (workers * 4)))
+            iterator = pool.imap_unordered(render_worker_task, tasks, chunksize=chunksize)
+
+            for res in tqdm(iterator, total=len(tasks), desc="Rendering"):
+                if res is not None:
+                    labels.append(res)
 
     print(f"\n  Rendered {len(labels):,} images. Memory: {get_memory_usage_mb():.1f} MB")
 
@@ -514,6 +653,10 @@ def main():
                         help="Random seed (overrides config)")
     parser.add_argument("--no_augment", action="store_true",
                         help="Disable image augmentations")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Number of parallel processes to use (overrides config)")
+    parser.add_argument("--no_parallel", action="store_true",
+                        help="Disable parallel processing entirely (forces single-threaded)")
 
     args = parser.parse_args()
 
@@ -525,6 +668,14 @@ def main():
     if args.no_augment:
         cfg['render'].setdefault('augmentations', {})['enabled'] = False
 
+    # Get worker count from config or CLI
+    cfg_workers = cfg['pipeline'].get('workers', 4)
+    if args.workers is not None:
+        cfg_workers = args.workers
+
+    # Perform System safety check
+    safe_workers = system_safety_check(cfg_workers, args.no_parallel)
+
     target_size = args.num_samples or cfg['corpus'].get('target_size', 128000)
 
     print("=" * 60)
@@ -534,16 +685,17 @@ def main():
     print(f"  Target size:  {target_size:,}")
     print(f"  Seed:         {cfg['pipeline'].get('seed', 42)}")
     print(f"  Phase:        {'Both' if args.phase is None else args.phase}")
+    print(f"  Workers:      {safe_workers}")
 
     start_time = time.time()
 
     if args.phase is None or args.phase == 1:
-        corpus = run_phase1(cfg, target_size)
+        corpus = run_phase1(cfg, target_size, workers=safe_workers)
     else:
         corpus = None
 
     if args.phase is None or args.phase == 2:
-        run_phase2(cfg, corpus, num_samples=target_size)
+        run_phase2(cfg, corpus, num_samples=target_size, workers=safe_workers)
 
     elapsed = time.time() - start_time
     print(f"\nTotal time: {elapsed:.1f}s ({elapsed/60:.1f} min)")
