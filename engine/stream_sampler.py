@@ -9,6 +9,7 @@ being in the final set.
 import gc
 import json
 import math
+import multiprocessing
 import random
 import time
 import unicodedata
@@ -22,7 +23,7 @@ from core.text_utils import (
     get_length_bucket,
     chunk_line,
 )
-from core.stream_loader import stream_corpus_lines
+from core.stream_loader import stream_corpus_lines, stream_files_lines
 
 
 # --- Bucket quota computation ---
@@ -366,6 +367,69 @@ def _apply_coverage_plan(
     return corpus
 
 
+def stream_sampler_worker(
+    file_paths: List[Path],
+    allowed_chars: Set[str],
+    quotas: Dict[tuple, int],
+    word_range: tuple,
+    max_chars: int,
+    short_max: int,
+    medium_max: int,
+    seed: int,
+) -> Tuple[Dict[tuple, List[Dict]], Dict[tuple, int], int, int, Dict[str, int]]:
+    """Worker task for Phase 1 stream sampling."""
+    rng = random.Random(seed)
+    reservoirs = {key: [] for key in quotas}
+    seen_count = Counter()
+    total_lines = 0
+    total_chunks = 0
+    script_counts = Counter()
+
+    for raw_line in stream_files_lines(file_paths):
+        total_lines += 1
+        cleaned = clean_text(raw_line, allowed_chars)
+        if not cleaned:
+            continue
+
+        chunks = chunk_line(cleaned, word_range, max_chars)
+        for chunk_text in chunks:
+            if not chunk_text.strip():
+                continue
+
+            total_chunks += 1
+            script_type = detect_script_type(chunk_text)
+            bucket_name = _SCRIPT_TO_BUCKET.get(script_type, 'symbol_heavy')
+            length_bucket = get_length_bucket(len(chunk_text), short_max, medium_max)
+            bucket_key = (bucket_name, length_bucket)
+
+            script_counts[script_type] += 1
+
+            if bucket_key not in quotas:
+                continue
+
+            quota = quotas[bucket_key]
+            seen_count[bucket_key] += 1
+            n_seen = seen_count[bucket_key]
+
+            entry = {
+                'text': chunk_text,
+                'script_type': script_type,
+                'length_bucket': length_bucket,
+                'source': 'raw_corpus',
+                'category': bucket_name,
+            }
+
+            # Algorithm R
+            if len(reservoirs[bucket_key]) < quota:
+                reservoirs[bucket_key].append(entry)
+            else:
+                j = rng.randint(0, n_seen - 1)
+                if j < quota:
+                    reservoirs[bucket_key][j] = entry
+
+    return reservoirs, dict(seen_count), total_lines, total_chunks, dict(script_counts)
+
+
 # --- Single-pass reservoir sampling ---
 
 def stream_sample(
@@ -382,6 +446,7 @@ def stream_sample(
     coverage_config: Optional[Dict] = None,
     seed: int = 42,
     synthetic_chunks: Optional[List[Dict]] = None,
+    workers: int = 1,
 ) -> List[Dict]:
     """Single-pass stratified reservoir sampling over the entire corpus.
 
@@ -424,57 +489,139 @@ def stream_sample(
 
     print(f"\n  Streaming corpus from: {corpus_dir}")
 
-    for raw_line in stream_corpus_lines(Path(corpus_dir)):
-        total_lines += 1
+    # Discover and sort files
+    corpus_path = Path(corpus_dir)
+    txt_files = list(corpus_path.glob("**/*.txt"))
+    jsonl_files = list(corpus_path.glob("**/*.jsonl"))
+    all_files = sorted(txt_files + jsonl_files)
 
-        cleaned = clean_text(raw_line, allowed_chars)
-        if not cleaned:
-            continue
+    if workers <= 1 or len(all_files) <= 1:
+        # Fallback to pure single-threaded streaming
+        for raw_line in stream_corpus_lines(corpus_path):
+            total_lines += 1
 
-        chunks = chunk_line(cleaned, word_range, max_chars)
-
-        for chunk_text in chunks:
-            if not chunk_text.strip():
+            cleaned = clean_text(raw_line, allowed_chars)
+            if not cleaned:
                 continue
 
-            total_chunks += 1
+            chunks = chunk_line(cleaned, word_range, max_chars)
 
-            bucket_name = _classify_entry(chunk_text, 'raw_corpus')
-            length_bucket = get_length_bucket(len(chunk_text), short_max, medium_max)
-            script_type = detect_script_type(chunk_text)
-            bucket_key = (bucket_name, length_bucket)
+            for chunk_text in chunks:
+                if not chunk_text.strip():
+                    continue
 
-            script_counts[script_type] += 1
+                total_chunks += 1
 
-            if bucket_key not in quotas:
-                continue
+                script_type = detect_script_type(chunk_text)
+                bucket_name = _SCRIPT_TO_BUCKET.get(script_type, 'symbol_heavy')
+                length_bucket = get_length_bucket(len(chunk_text), short_max, medium_max)
+                bucket_key = (bucket_name, length_bucket)
 
-            quota = quotas[bucket_key]
-            seen_count[bucket_key] += 1
-            n_seen = seen_count[bucket_key]
+                script_counts[script_type] += 1
 
-            entry = {
-                'text': chunk_text,
-                'script_type': script_type,
-                'length_bucket': length_bucket,
-                'source': 'raw_corpus',
-                'category': bucket_name,
-            }
+                if bucket_key not in quotas:
+                    continue
 
-            # Algorithm R
-            if len(reservoirs[bucket_key]) < quota:
-                reservoirs[bucket_key].append(entry)
+                quota = quotas[bucket_key]
+                seen_count[bucket_key] += 1
+                n_seen = seen_count[bucket_key]
+
+                entry = {
+                    'text': chunk_text,
+                    'script_type': script_type,
+                    'length_bucket': length_bucket,
+                    'source': 'raw_corpus',
+                    'category': bucket_name,
+                }
+
+                # Algorithm R
+                if len(reservoirs[bucket_key]) < quota:
+                    reservoirs[bucket_key].append(entry)
+                else:
+                    j = rng.randint(0, n_seen - 1)
+                    if j < quota:
+                        reservoirs[bucket_key][j] = entry
+
+            if total_lines % 50_000 == 0:
+                elapsed = time.time() - start_time
+                fill = sum(len(r) for r in reservoirs.values())
+                print(f"    {total_lines:>12,} lines -> {total_chunks:>14,} chunks"
+                      f"  | reservoirs: {fill:>8,}/{total_quota:,}"
+                      f"  | {elapsed:.0f}s")
+    else:
+        # Parallel stream sampling logic!
+        print(f"  Running in parallel with {workers} workers across {len(all_files)} files")
+
+        # 1. Distribute files among workers
+        file_chunks = [[] for _ in range(workers)]
+        for idx, file_path in enumerate(all_files):
+            file_chunks[idx % workers].append(file_path)
+
+        # 2. Spawning process pool with 'spawn' context
+        ctx = multiprocessing.get_context('spawn')
+
+        tasks = []
+        for w_idx in range(workers):
+            w_files = file_chunks[w_idx]
+            w_seed = seed + w_idx + 1000
+            tasks.append((
+                w_files,
+                allowed_chars,
+                quotas,
+                word_range,
+                max_chars,
+                short_max,
+                medium_max,
+                w_seed,
+            ))
+
+        with ctx.Pool(processes=workers) as pool:
+            worker_results = pool.starmap(stream_sampler_worker, tasks)
+
+        # 3. Merge worker stats
+        total_lines = sum(r[2] for r in worker_results)
+        total_chunks = sum(r[3] for r in worker_results)
+
+        for r in worker_results:
+            for s_type, s_count in r[4].items():
+                script_counts[s_type] += s_count
+
+        # 4. Perform weighted merge of reservoirs for each bucket key
+        rng_merge = random.Random(seed)
+        for key in quotas:
+            candidates = []
+            worker_seen = []
+            for r in worker_results:
+                w_res = r[0].get(key, [])
+                w_seen_cnt = r[1].get(key, 0)
+                if w_seen_cnt > 0:
+                    candidates.append(w_res)
+                    worker_seen.append(w_seen_cnt)
+                    seen_count[key] += w_seen_cnt
+
+            N = seen_count[key]
+            M = quotas[key]
+
+            if N <= M:
+                # Just take all
+                for w_res in candidates:
+                    reservoirs[key].extend(w_res)
             else:
-                j = rng.randint(0, n_seen - 1)
-                if j < quota:
-                    reservoirs[bucket_key][j] = entry
+                # Weighted sampling without replacement (Algorithm A-ES)
+                all_items = []
+                all_weights = []
+                for w_res, n_i in zip(candidates, worker_seen):
+                    k_i = len(w_res)
+                    if k_i > 0:
+                        w_i = n_i / k_i
+                        for item in w_res:
+                            all_items.append(item)
+                            all_weights.append(w_i)
 
-        if total_lines % 50_000 == 0:
-            elapsed = time.time() - start_time
-            fill = sum(len(r) for r in reservoirs.values())
-            print(f"    {total_lines:>12,} lines -> {total_chunks:>14,} chunks"
-                  f"  | reservoirs: {fill:>8,}/{total_quota:,}"
-                  f"  | {elapsed:.0f}s")
+                # Key = r^(1/w)
+                keys = [rng_merge.random() ** (1.0 / w) for w in all_weights]
+                sorted_candidates = [item for _, item in sorted(zip(keys, all_items), key=lambda x: x[0], reverse=True)]
+                reservoirs[key] = sorted_candidates[:M]
 
     elapsed = time.time() - start_time
     print(f"\n  Scanned {total_lines:,} lines -> {total_chunks:,} chunks in {elapsed:.1f}s")

@@ -21,6 +21,28 @@ def load_word_dict(
         print(f"  [WARN] Word dictionary not found: {word_dict_path}")
         return []
 
+    import pickle
+    import hashlib
+
+    chars_str = ''.join(sorted(allowed_chars))
+    chars_hash = hashlib.md5(chars_str.encode('utf-8')).hexdigest()
+    mtime = path.stat().st_mtime
+    cache_path = path.with_suffix('.cache.pkl')
+
+    if cache_path.exists():
+        try:
+            with open(cache_path, 'rb') as cf:
+                cache_data = pickle.load(cf)
+            if (cache_data.get('mtime') == mtime and 
+                cache_data.get('chars_hash') == chars_hash and
+                cache_data.get('max_entries') == max_entries):
+                words = cache_data['words']
+                print(f"  Loaded word dictionary from cache: {cache_path} (instant)")
+                print(f"  Extracted {len(words):,} unique Malayalam words")
+                return words
+        except Exception:
+            pass
+
     print(f"  Loading word dictionary from: {word_dict_path}")
 
     words_set = set()
@@ -56,6 +78,21 @@ def load_word_dict(
                         words_set.add(filtered)
 
     words = sorted(words_set)
+
+    # Save the parsed and cleaned list of words to pickle cache
+    try:
+        cache_data = {
+            'mtime': mtime,
+            'chars_hash': chars_hash,
+            'max_entries': max_entries,
+            'words': words,
+        }
+        with open(cache_path, 'wb') as cf:
+            pickle.dump(cache_data, cf)
+        print(f"  Saved parsed dictionary cache to: {cache_path}")
+    except Exception:
+        pass
+
     print(f"  Extracted {len(words):,} unique Malayalam words")
     return words
 
