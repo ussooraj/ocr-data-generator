@@ -29,6 +29,12 @@ Originally built for **Malayalam** (ISO: `ml`) - one of the most complex Brahmic
 
 ## Features
 
+### High-Performance Acceleration
+- **Parallel Reservoir Sampling** - parallelized corpus streaming that utilizes physical/logical cores, featuring a mathematically rigorous **Algorithm A-ES (Weighted Reservoir Sampling without Replacement)** to merge local reservoirs with zero statistical bias
+- **GIL-Free Image Synthesis** - spawns isolated rendering subprocesses using the `'spawn'` start method to bypass Python's GIL and ensure absolute PyGObject/Cairo graphics stability
+- **Zero Parent-Process I/O Bottlenecks** - worker processes write generated images directly to disk, passing only minimal metadata tuples back to the main process via IPC
+- **System Environment Safety Checks** - integrates active CPU-core checks and RAM-pressure autothrottling via `psutil` (estimating ~150 MB RAM per Phase 2 worker) to automatically adjust worker count and prevent Out-Of-Memory (OOM) crashes
+
 ### Linguistic Balancing
 - **Distribution-aware sampling** - control the exact ratio of Malayalam-only, English-only, mixed-language, symbol-heavy, and rare-character text
 - **Character-level balancing** - ensures uniform per-character coverage, which is especially helpful for CTC-based models that require balanced character frequency distributions to avoid bias toward common glyphs
@@ -99,14 +105,22 @@ pip install -r requirements.txt
 
 ### Generate Dataset
 
+The generation pipeline is parallelized by default. It performs a **System Environment Safety Check** on startup to determine the number of physical and logical CPU cores, inspect available system RAM, and auto-throttle the number of worker processes to prevent Out-of-Memory (OOM) crashes.
+
 ```bash
-# Full pipeline: corpus balancing + image rendering
+# Full pipeline: parallel corpus balancing + parallel image rendering (default physical CPU cores)
 python generate.py --config configs/main.yaml --num_samples 128000
 
-# Phase 1 only: build and validate the balanced corpus
+# Run with custom parallel worker processes (e.g., 8 workers)
+python generate.py --config configs/main.yaml --workers 8
+
+# Disable parallel execution entirely (forces single-threaded safety mode)
+python generate.py --config configs/main.yaml --no_parallel
+
+# Phase 1 only: build and validate the balanced corpus (parallel)
 python generate.py --config configs/main.yaml --phase 1
 
-# Phase 2 only: render from a previously built corpus
+# Phase 2 only: render from a previously built corpus (parallel)
 python generate.py --config configs/main.yaml --phase 2
 ```
 
@@ -141,7 +155,7 @@ paths:
   backgrounds_dir: ./backgrounds
 
 pipeline:
-  workers: 4       # parallel corpus processing threads
+  workers: 4       # parallel workers used in Phase 1 & Phase 2 pipelines
   seed: 42         # deterministic reproducibility
   batch_size: 1000
 ```
@@ -217,6 +231,8 @@ augmentations:
 | `--phase {1,2}` | Run only Phase 1 (corpus) or Phase 2 (render) |
 | `--seed N` | Override random seed for reproducibility |
 | `--no_augment` | Disable all image augmentations |
+| `--workers N` | Override number of parallel worker processes to use |
+| `--no_parallel` | Disable parallel processing entirely (forces single-threaded safety mode) |
 
 ---
 
@@ -258,7 +274,7 @@ M-Synth/
 - [ ] Multi-script support (Tamil, Telugu, Kannada, Hindi)
 - [ ] Export to Hugging Face `datasets` format
 - [ ] GPU-accelerated batch rendering
-- [ ] Multithreaded augmentation pipeline
+- [x] Multithreaded / Multiprocessed parallel synthesis & augmentation pipeline
 
 ---
 
